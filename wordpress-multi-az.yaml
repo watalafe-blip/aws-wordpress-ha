@@ -1,0 +1,255 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Highly available, scalable WordPress on AWS (updated version of the AWS sample
+  WordPress_Multi_AZ template). Application Load Balancer + EC2 Auto Scaling group
+  (launch template, Amazon Linux 2023) + Amazon RDS MySQL (optional Multi-AZ).
+  No SSH: instances are reached with Session Manager. WARNING: this creates billable
+  resources (ALB, EC2, RDS). Delete the stack when you finish the lab.
+
+Parameters:
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: VPC to deploy into (the default VPC is fine).
+  Subnets:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: Pick at least 2 public subnets in different Availability Zones of that VPC.
+  InstanceType:
+    Type: String
+    Default: t3.micro
+    AllowedValues: [t3.micro, t3.small, t2.micro]
+    Description: WordPress web server instance type.
+  WebServerCapacity:
+    Type: Number
+    Default: 1
+    MinValue: 1
+    MaxValue: 5
+    Description: Initial number of web servers (the group can scale up to 5).
+  DBClass:
+    Type: String
+    Default: db.t3.micro
+    AllowedValues: [db.t3.micro, db.t4g.micro, db.t3.small]
+    Description: Database instance class.
+  DBAllocatedStorage:
+    Type: Number
+    Default: 20
+    MinValue: 20
+    MaxValue: 100
+    Description: Database storage in GiB (20 is the minimum for MySQL).
+  MultiAZDatabase:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: Create a standby database in a second AZ (doubles the database cost).
+  DBName:
+    Type: String
+    Default: wordpressdb
+    AllowedPattern: "[a-zA-Z][a-zA-Z0-9]*"
+    MinLength: 1
+    MaxLength: 64
+    Description: WordPress database name.
+  DBUser:
+    Type: String
+    Default: wpadmin
+    AllowedPattern: "[a-zA-Z][a-zA-Z0-9]*"
+    MinLength: 1
+    MaxLength: 16
+    Description: Database admin user name.
+  DBPassword:
+    Type: String
+    NoEcho: true
+    AllowedPattern: "[a-zA-Z0-9]*"
+    MinLength: 8
+    MaxLength: 41
+    Description: Database admin password (8-41 letters and numbers).
+  LatestAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+    Description: Latest Amazon Linux 2023 AMI (looked up automatically).
+
+Resources:
+  # ---------- Security groups: internet -> ALB -> web servers -> database ----------
+  ALBSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Allow HTTP from the internet to the load balancer
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+
+  WebServerSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Allow HTTP only from the load balancer
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          SourceSecurityGroupId: !Ref ALBSecurityGroup
+
+  DBSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Allow MySQL only from the web servers
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 3306
+          ToPort: 3306
+          SourceSecurityGroupId: !Ref WebServerSecurityGroup
+
+  # ---------- Load balancer ----------
+  ApplicationLoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Scheme: internet-facing
+      Subnets: !Ref Subnets
+      SecurityGroups: [!Ref ALBSecurityGroup]
+
+  ALBTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      VpcId: !Ref VpcId
+      Port: 80
+      Protocol: HTTP
+      TargetType: instance
+      HealthCheckPath: /
+      Matcher:
+        HttpCode: "200-399"
+      HealthCheckIntervalSeconds: 15
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 5
+      TargetGroupAttributes:
+        - Key: stickiness.enabled
+          Value: "true"
+        - Key: stickiness.type
+          Value: lb_cookie
+
+  ALBListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref ApplicationLoadBalancer
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref ALBTargetGroup
+
+  # ---------- Database ----------
+  DBSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: Subnets for the WordPress database
+      SubnetIds: !Ref Subnets
+
+  DBInstance:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Delete          # lab setting; use Snapshot for real sites
+    UpdateReplacePolicy: Delete
+    Properties:
+      Engine: mysql
+      DBName: !Ref DBName
+      MasterUsername: !Ref DBUser
+      MasterUserPassword: !Ref DBPassword
+      DBInstanceClass: !Ref DBClass
+      AllocatedStorage: !Ref DBAllocatedStorage
+      StorageType: gp2
+      MultiAZ: !Ref MultiAZDatabase
+      PubliclyAccessible: false
+      DBSubnetGroupName: !Ref DBSubnetGroup
+      VPCSecurityGroups: [!GetAtt DBSecurityGroup.GroupId]
+      BackupRetentionPeriod: 1
+
+  # ---------- Web servers ----------
+  WebServerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+
+  WebServerInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref WebServerRole]
+
+  WebServerLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateData:
+        ImageId: !Ref LatestAmiId
+        InstanceType: !Ref InstanceType
+        IamInstanceProfile:
+          Arn: !GetAtt WebServerInstanceProfile.Arn
+        SecurityGroupIds: [!Ref WebServerSecurityGroup]
+        MetadataOptions:
+          HttpTokens: required
+        UserData:
+          Fn::Base64: !Sub
+            - |
+              #!/bin/bash
+              set -euxo pipefail
+              dnf install -y httpd php php-mysqlnd php-gd php-xml php-mbstring php-fpm wget tar
+              cd /tmp
+              wget -q https://wordpress.org/latest.tar.gz
+              tar -xzf latest.tar.gz
+              cp -r wordpress/* /var/www/html/
+              cd /var/www/html
+              cp wp-config-sample.php wp-config.php
+              sed -i "s/database_name_here/${DBName}/" wp-config.php
+              sed -i "s/username_here/${DBUser}/" wp-config.php
+              sed -i "s/password_here/${DBPassword}/" wp-config.php
+              sed -i "s/localhost/${DBHost}/" wp-config.php
+              # Unique security keys for this site
+              SALT=$(curl -s https://api.wordpress.org/secret-key/1.1/salt/)
+              printf '%s\n' "$SALT" > /tmp/salt.txt
+              sed -i "/put your unique phrase here/d" wp-config.php
+              sed -i "/@since 2.6.0/r /tmp/salt.txt" wp-config.php
+              chown -R apache:apache /var/www/html
+              systemctl enable --now php-fpm httpd
+            - DBHost: !GetAtt DBInstance.Endpoint.Address
+
+  WebServerGroup:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    Properties:
+      VPCZoneIdentifier: !Ref Subnets
+      LaunchTemplate:
+        LaunchTemplateId: !Ref WebServerLaunchTemplate
+        Version: !GetAtt WebServerLaunchTemplate.LatestVersionNumber
+      MinSize: "1"
+      MaxSize: "5"
+      DesiredCapacity: !Ref WebServerCapacity
+      TargetGroupARNs: [!Ref ALBTargetGroup]
+      HealthCheckType: ELB
+      HealthCheckGracePeriod: 300
+      Tags:
+        - Key: Name
+          Value: !Sub ${AWS::StackName}-wordpress
+          PropagateAtLaunch: true
+
+  CPUScalingPolicy:
+    Type: AWS::AutoScaling::ScalingPolicy
+    Properties:
+      AutoScalingGroupName: !Ref WebServerGroup
+      PolicyType: TargetTrackingScaling
+      TargetTrackingConfiguration:
+        PredefinedMetricSpecification:
+          PredefinedMetricType: ASGAverageCPUUtilization
+        TargetValue: 60
+
+Outputs:
+  WebsiteURL:
+    Description: Open this to finish the WordPress setup (wait ~5 minutes after the stack completes).
+    Value: !Sub http://${ApplicationLoadBalancer.DNSName}/
+  DatabaseEndpoint:
+    Description: RDS MySQL endpoint (private, reachable only from the web servers).
+    Value: !GetAtt DBInstance.Endpoint.Address
